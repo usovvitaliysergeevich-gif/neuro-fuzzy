@@ -1,0 +1,174 @@
+name: neuro-fuzzy
+
+services:
+  neuro-fuzzy-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: neuro-fuzzy-api:local
+    command: ["uvicorn", "app.neuro_fuzzy_service.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    environment: &app_environment
+      INFRA_ENABLED: "true"
+      DB_URL: "postgresql://${POSTGRES_USER:-dataanalysis}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-neuro_fuzzy}"
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:-dataanalysis}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}"
+      MINIO_BUCKET_DATASETS: "datasets"
+      MINIO_BUCKET_MODELS: "trained-models"
+      REDIS_URL: "redis://redis:6379/0"
+      NATS_URL: "nats://nats:4222"
+      NEURO_FUZZY_DATA_DIR: "/app/.data/neuro_fuzzy"
+      WORKER_CONCURRENCY: "2"
+      WORKER_MAX_ATTEMPTS: "5"
+      AUTH_ENABLED: "true"
+      AUTH_PROVIDER: "keycloak"
+      KEYCLOAK_ISSUER: "${KEYCLOAK_ISSUER:-http://localhost:8081/realms/neuro-fuzzy}"
+      KEYCLOAK_JWKS_URL: "http://keycloak:8080/realms/neuro-fuzzy/protocol/openid-connect/certs"
+      KEYCLOAK_AUDIENCE: "neuro-fuzzy-api"
+      NEURO_FUZZY_CORS_ORIGINS: "${NEURO_FUZZY_CORS_ORIGINS:-*}"
+      LOG_LEVEL: "INFO"
+    volumes:
+      - neuro_fuzzy_data:/app/.data/neuro_fuzzy
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      neuro-fuzzy-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+
+  neuro-fuzzy-worker:
+    image: neuro-fuzzy-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.neuro_fuzzy_service.worker"]
+    environment: *app_environment
+    volumes:
+      - neuro_fuzzy_data:/app/.data/neuro_fuzzy
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      neuro-fuzzy-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+
+  neuro-fuzzy-migrate:
+    image: neuro-fuzzy-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DB_URL: "postgresql+asyncpg://${POSTGRES_USER:-dataanalysis}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-neuro_fuzzy}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-dataanalysis}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: "${POSTGRES_DB:-neuro_fuzzy}"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  minio:
+    image: bitnamilegacy/minio:latest
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-dataanalysis}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}"
+      MINIO_API_PORT_NUMBER: "9000"
+      MINIO_CONSOLE_PORT_NUMBER: "9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/bitnami/minio/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data/jetstream", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.3.3
+    command: ["start-dev", "--import-realm", "--http-port=8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: "admin"
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}"
+      KC_HOSTNAME: "${KEYCLOAK_ISSUER_BASE:-http://localhost:8081}"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./keycloak/realm-neuro-fuzzy.json:/opt/keycloak/data/import/realm-neuro-fuzzy.json:ro
+      - keycloak_data:/opt/keycloak/data
+    restart: unless-stopped
+
+volumes:
+  neuro_fuzzy_data:
+  postgres_data:
+  minio_data:
+  redis_data:
+  nats_data:
+  keycloak_data:

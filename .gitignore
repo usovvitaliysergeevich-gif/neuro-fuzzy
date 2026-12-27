@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.env
+.data/
+artifacts/
+*.db
+*.zip
+settings.local.json
+_backup_before_patch_*/
+.vscode/
