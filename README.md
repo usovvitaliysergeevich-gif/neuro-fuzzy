@@ -1,69 +1,54 @@
-# Neuro-Fuzzy Service (ANFIS API & Worker)
+# Neuro-Fuzzy Service
 
-Микросервис для загрузки и предобработки табличных данных, базового статистического/ML-анализа и асинхронного обучения нейро-нечётких сетей архитектуры ANFIS (вывод Такаги–Сугено 0-го и 1-го порядков).
+Сервис для работы с табличными данными (CSV/XLSX), базового анализа и обучения нейро-нечёткой сети ANFIS (Такаги–Сугено 0-го и 1-го порядков).
 
-Сервис спроектирован как самостоятельный компонент более крупной системы: он принимает и отдаёт структурированные JSON-данные (включая историю обучения, тестовые предсказания и параметры правил для визуализации на стороне фронтенда или внешних сервисов) и предназначен для запуска в общем `docker-compose.yml` платформы.
+Собран в виде отдельного модуля на FastAPI: данные и результаты отдаются в JSON, чтобы их можно было использовать с фронтенда или из других сервисов в общем `docker-compose.yml`.
 
----
+## Из чего состоит
 
-## Состав модуля
+Из одного `Dockerfile` собирается образ `neuro-fuzzy-api:local`, который запускается в трёх контейнерах:
 
-Модуль собирается в один Docker-образ (`Dockerfile`, тег по умолчанию `neuro-fuzzy-api:local`) и запускается в виде трёх контейнеров:
+- `neuro-fuzzy-migrate` — прогоняет миграции Alembic при старте и завершается
+- `neuro-fuzzy-api` — сам HTTP API на порту `8000`
+- `neuro-fuzzy-worker` — фоновый воркер, который забирает задачи обучения из NATS и обучает модель
 
-| Контейнер | Команда запуска | Назначение |
-| :--- | :--- | :--- |
-| `neuro-fuzzy-migrate` | `alembic upgrade head` | Однократное применение миграций БД перед стартом сервиса |
-| `neuro-fuzzy-api` | `uvicorn app.neuro_fuzzy_service.main:app --host 0.0.0.0 --port 8000` | HTTP API (FastAPI), аутентификация JWT, постановка задач в очередь |
-| `neuro-fuzzy-worker` | `python -m app.neuro_fuzzy_service.worker` | Фоновый воркер NATS JetStream, выполняющий обучение ANFIS и сохранение артефактов |
+В полном режиме (`INFRA_ENABLED=true`) используются PostgreSQL 16 (метаданные и результаты), MinIO (файлы датасетов и веса `.npz`), Redis 7 (кэш и отмена задач), NATS 2 JetStream (очередь обучения) и Keycloak 26 (JWT-авторизация).
 
-**Зависимости инфраструктурного режима (`INFRA_ENABLED=true`):**
-* **PostgreSQL 16** — метаданные датасетов, статусы задач, результаты и классические модели;
-* **MinIO** — объектное хранилище исходных файлов (`.csv`, `.xlsx`) и обученных весов (`.npz`);
-* **Redis 7** — кэш и координация отмены задач;
-* **NATS 2 (JetStream)** — очередь задач обучения (`NF_TRAINING`) и публикация событий прогресса;
-* **Keycloak 26** — выдача и проверка JWT-токенов (OIDC / RBAC).
+## Запуск через Docker Compose
 
----
-
-## Быстрый старт (автономный запуск через Docker Compose)
-
-Требуются Docker Desktop / Docker Engine с плагином `docker compose`.
-
-1. Создайте `.env` из шаблона и задайте пароли:
+1. Скопировать шаблон переменных и вписать пароли:
 ```powershell
 copy .env.example .env
 ```
-   Обязательные переменные: `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`.
+   Нужно заполнить `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`.
 
-2. Соберите образ и запустите стек:
+2. Собрать и поднять контейнеры:
 ```powershell
 docker compose up --build -d
 ```
 
-3. Проверьте готовность сервиса и зависимостей:
+3. Проверить, что API поднялся:
 ```powershell
 Invoke-RestMethod http://localhost:8000/health
 Invoke-RestMethod http://localhost:8000/health/ready
 ```
-   Swagger UI доступен по адресу `http://localhost:8000/docs`, схема OpenAPI — `http://localhost:8000/openapi.json`.
+   Документация Swagger открывается на `http://localhost:8000/docs` (схема — `/openapi.json`).
 
-4. (Опционально) Запустите сквозную проверку живого стека (Keycloak, RBAC, изоляция данных, обучение TS-1 через NATS/Worker и генерация графиков):
+4. Если нужно сразу проверить весь стек (Keycloak, роли, загрузку, обучение TS-1 через воркер и графики):
 ```powershell
 python scripts/smoke_test_docker.py --visualize
 ```
 
-Для остановки стека:
+Остановить всё:
 ```powershell
 docker compose down
 ```
 
----
+## Подключение в общий `docker-compose.yml`
 
-## Встраивание в общий `docker-compose.yml` системы
+Файл `docker-compose.yml` в этом репозитории поднимает всё целиком для автономной проверки. Если Postgres, MinIO, Redis, NATS и Keycloak уже есть в общей системе, в общий `docker-compose.yml` достаточно перенести только три сервиса модуля и подключить их к общей сети.
 
-Входящий в репозиторий `docker-compose.yml` поднимает полный автономный стенд вместе с PostgreSQL, MinIO, Redis, NATS и Keycloak. При интеграции модуля в общую систему, где эти сервисы уже развёрнуты централизованно, в общий `docker-compose.yml` добавляются **только 3 сервиса модуля** (`neuro-fuzzy-migrate`, `neuro-fuzzy-api`, `neuro-fuzzy-worker`), подключённые к общей Docker-сети системы.
-
-### Пример фрагмента для общего `docker-compose.yml`
+Пример блока для общего compose:
 
 ```yaml
 services:
@@ -85,7 +70,6 @@ services:
   neuro-fuzzy-api:
     image: neuro-fuzzy-api:local
     command: ["uvicorn", "app.neuro_fuzzy_service.main:app", "--host", "0.0.0.0", "--port", "8000"]
-    # При наличии общего API Gateway проброс ports на хост можно убрать
     ports:
       - "${NF_API_PORT:-8000}:8000"
     environment: &nf_env
@@ -137,45 +121,27 @@ services:
     networks:
       - platform_net
     restart: unless-stopped
-
-volumes:
-  neuro_fuzzy_data:
-
-networks:
-  platform_net:
-    driver: bridge
 ```
 
-### Основные переменные окружения
+Внутри общей Docker-сети к сервису можно обращаться по адресу `http://neuro-fuzzy-api:8000` (снаружи — `http://localhost:8000`).
 
-| Переменная | Обязательна | Описание |
-| :--- | :---: | :--- |
-| `INFRA_ENABLED` | да | `true` — работа с PostgreSQL/MinIO/Redis/NATS; `false` — локальный режим без внешней инфраструктуры |
-| `DB_URL` | при `INFRA_ENABLED=true` | Строка подключения PostgreSQL (`postgresql://...` для API/Worker, `postgresql+asyncpg://...` для `migrate`) |
-| `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | при `INFRA_ENABLED=true` | Адрес и ключи доступа к MinIO |
-| `REDIS_URL`, `NATS_URL` | при `INFRA_ENABLED=true` | Адреса Redis и NATS JetStream |
-| `AUTH_ENABLED`, `AUTH_PROVIDER` | нет | Включение проверки JWT (`true` / `keycloak`) |
-| `KEYCLOAK_ISSUER`, `KEYCLOAK_JWKS_URL`, `KEYCLOAK_AUDIENCE` | при `AUTH_ENABLED=true` | Публичный `iss` токена, внутрисетевой URL ключей JWKS и целевая аудитория (`aud`) |
-| `NEURO_FUZZY_CORS_ORIGINS` | нет | Разрешённые домены фронтенда через запятую (по умолчанию `*`) |
-| `WORKER_CONCURRENCY` | нет | Число одновременных задач обучения на один экземпляр воркера (по умолчанию `2`) |
+Основные настройки через env:
+- `INFRA_ENABLED` — `true` для работы с Postgres/MinIO/Redis/NATS, `false` для локального режима
+- `DB_URL` — адрес Postgres (`postgresql+asyncpg://...` для миграций, `postgresql://...` для API и воркера)
+- `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` — доступ к MinIO
+- `REDIS_URL`, `NATS_URL` — адреса Redis и NATS
+- `AUTH_ENABLED`, `KEYCLOAK_ISSUER`, `KEYCLOAK_JWKS_URL`, `KEYCLOAK_AUDIENCE` — проверка JWT через Keycloak
+- `NEURO_FUZZY_CORS_ORIGINS` — разрешённые адреса фронтенда (по умолчанию `*`)
 
-### Подключение из других сервисов системы
+## Примеры работы с API
 
-* **Внутри общей Docker-сети:** `http://neuro-fuzzy-api:8000`
-* **Через проброшенный порт на хосте:** `http://localhost:8000`
-* **Аутентификация:** заголовок `Authorization: Bearer <access_token>`, где токен выдан общим Keycloak (роли `user` и `admin`). При локальном запуске без Keycloak (`AUTH_ENABLED=false`) владелец данных передаётся заголовком `X-User-ID`.
-* **Изоляция данных:** все датасеты и задачи привязаны к `sub` (идентификатору пользователя из JWT) — доступ к чужим ресурсам возвращает `HTTP 404`.
-* **Спецификация контракта:** `GET /openapi.json` (для автогенерации клиентов на фронтенде и в смежных сервисах).
+В тестовом реалме Keycloak (`keycloak/realm-neuro-fuzzy.json`) созданы два пользователя:
+- `demo` / `demo-change-me` (роль `user`)
+- `admin` / `admin-change-me` (роли `user`, `admin`)
 
----
+Все датасеты и задачи привязаны к `sub` из токена, чужие данные не видны (`404`). Если `AUTH_ENABLED=false`, пользователя можно передавать заголовком `X-User-ID`.
 
-## Как вызывать API (примеры)
-
-### 1. Получение токена (Keycloak)
-
-В автономном стенде импортирован реалм `neuro-fuzzy` (`keycloak/realm-neuro-fuzzy.json`) с двумя тестовыми учётными записями:
-* `demo` / `demo-change-me` (роль `user`)
-* `admin` / `admin-change-me` (роли `user`, `admin`)
+### 1. Получить токен
 
 ```powershell
 $token = (Invoke-RestMethod -Method Post `
@@ -186,11 +152,9 @@ $token = (Invoke-RestMethod -Method Post `
     username   = "demo"
     password   = "demo-change-me"
   }).access_token
-
-$headers = @{ Authorization = "Bearer $token" }
 ```
 
-### 2. Загрузка датасета (`POST /api/v1/datasets/upload`)
+### 2. Загрузить датасет
 
 ```bash
 curl -X POST "http://localhost:8000/api/v1/datasets/upload" \
@@ -198,38 +162,11 @@ curl -X POST "http://localhost:8000/api/v1/datasets/upload" \
   -F "file=@data.csv;type=text/csv"
 ```
 
-Ответ (`201 Created`):
-```json
-{
-  "dataset_id": "6e874139-66c9-4976-9051-bdd4253e45fa",
-  "filename": "data.csv",
-  "size_bytes": 2418,
-  "columns": ["x1", "x2", "y"],
-  "rows": 120
-}
-```
+В ответ вернётся `dataset_id`, список колонок и число строк.
 
-### 3. Предобработка и корреляционный анализ
+### 3. Запустить обучение ANFIS
 
-Доступно 9 операций предобработки под префиксом `/api/v1/datasets/{dataset_id}/processing/`: `remove-columns`, `remove-rows`, `cell` (`PATCH`), `missing` (`GET`), `drop-missing`, `fill-mean`, `scale` (`standard`, `minmax`, `robust`, `maxabs`), `encode` и `one-hot`.
-
-Пример вычисления корреляционной матрицы (`POST /api/v1/analysis/correlation`):
-```json
-{
-  "dataset_id": "6e874139-66c9-4976-9051-bdd4253e45fa",
-  "columns": ["x1", "x2", "y"],
-  "method": "pearson"
-}
-```
-
-### 4. Запуск обучения ANFIS (`POST /api/v1/networks/train`)
-
-Параметр `sugeno_order` задаёт порядок вывода Такаги–Сугено:
-* `0` — константные последствия правил (по умолчанию);
-* `1` — линейные последствия правил с гибридным обучением (регуляризованный МНК + градиентный шаг для функций принадлежности).
-
-Максимальное число правил (`nodes_per_input ** len(feature_columns)`) ограничено `1024` для защиты воркера от переполнения памяти.
-
+`POST /api/v1/networks/train`:
 ```json
 {
   "dataset_id": "6e874139-66c9-4976-9051-bdd4253e45fa",
@@ -246,95 +183,63 @@ curl -X POST "http://localhost:8000/api/v1/datasets/upload" \
 }
 ```
 
-Ответ (`202 Accepted`):
-```json
-{
-  "task_id": "bef819da-eb22-479a-bf5f-f17164946e3b",
-  "dataset_id": "6e874139-66c9-4976-9051-bdd4253e45fa",
-  "status": "pending"
-}
-```
+- `sugeno_order: 0` — Такаги–Сугено 0-го порядка (по умолчанию)
+- `sugeno_order: 1` — Такаги–Сугено 1-го порядка (линейные последствия, гибридное обучение с МНК)
+- Есть ограничение на число правил (`nodes_per_input ** len(feature_columns) <= 1024`), чтобы воркер не упёрся в память.
 
-### 5. Проверка статуса, метрик, правил и прогнозирование
+### 4. Забрать результаты, правила и сделать прогноз
 
-* `GET /api/v1/tasks/{task_id}` — текущий статус (`pending` / `training` / `completed` / `cancelled` / `failed`) и прогресс по эпохам.
-* `POST /api/v1/tasks/{task_id}/cancel` — отмена выполняющейся задачи.
-* `GET /api/v1/tasks/{task_id}/results` — метрики (`mse`, `rmse`, `mae`, `r2`), разбиение выборки, а также готовые массивы для графиков:
-  * `history`: `{ "epochs": [...], "train_loss": [...], "val_loss": [...] }`
-  * `test_predictions`: `{ "y_true": [[...]], "y_pred": [[...]] }`
-* `GET /api/v1/tasks/{task_id}/rules` — извлечённая база нечётких правил (`antecedents`, `consequent`, `rule_text`) и параметры нормализатора `scaler`.
-* `GET /api/v1/tasks/{task_id}/model` — скачивание весов обученной сети (`.npz`).
-* `POST /api/v1/tasks/{task_id}/predict` — прогноз на новых сырых данных (масштабирование сохранённым `StandardScaler` применяется автоматически):
+- `GET /api/v1/tasks/{task_id}` — статус (`pending`, `training`, `completed`, `cancelled`, `failed`) и текущая эпоха
+- `POST /api/v1/tasks/{task_id}/cancel` — отмена задачи
+- `GET /api/v1/tasks/{task_id}/results` — метрики (`mse`, `rmse`, `mae`, `r2`), разбиение выборки, история ошибок `history` и тестовые пары `test_predictions` (для графиков)
+- `GET /api/v1/tasks/{task_id}/rules` — нечёткие правила и параметры `scaler`
+- `GET /api/v1/tasks/{task_id}/model` — скачать файл модели `.npz`
+- `POST /api/v1/tasks/{task_id}/predict` — прогноз на новых сырых данных (нормализация применяется автоматически):
 ```json
 {
   "rows": [[2.5, 3.0], [4.0, 2.2]]
 }
 ```
 
-### 6. Классические модели для сравнения
+### 5. Остальные эндпоинты
 
-* `POST /api/v1/analysis/models` — обучение классических моделей (`linear_regression`, `ridge`, `lasso`, `svm`, `svc`, `knn`, `knn_classifier`, `decision_tree`, `random_forest`, `logistic_regression`).
-* `POST /api/v1/analysis/predict` — применение сохранённой классической модели.
+- Датасеты: `POST /api/v1/datasets/from-url`, `GET /api/v1/datasets`, `GET/PATCH/DELETE /api/v1/datasets/{id}`, `GET /api/v1/datasets/{id}/download?format=csv|xlsx`
+- Предобработка (`/api/v1/datasets/{id}/processing/`): `remove-columns`, `remove-rows`, `cell` (`PATCH`), `missing` (`GET`), `drop-missing`, `fill-mean`, `scale` (`standard`, `minmax`, `robust`, `maxabs`), `encode`, `one-hot`
+- Корреляция и классические модели: `POST /api/v1/analysis/correlation`, `POST /api/v1/analysis/models`, `POST /api/v1/analysis/predict` (доступны `linear_regression`, `ridge`, `lasso`, `svm`, `svc`, `knn`, `knn_classifier`, `decision_tree`, `random_forest`, `logistic_regression`)
+- Служебные: `GET /api/v1/auth/me`, `GET /api/v1/admin/diagnostics` (только для роли `admin`)
 
-### Сводная таблица эндпоинтов
+## Графики и таблицы
 
-| Метод и путь | Назначение |
-| :--- | :--- |
-| `GET /health`, `GET /health/ready` | Проверки liveness и readiness (PostgreSQL, MinIO, Redis, NATS) |
-| `GET /api/v1/auth/me` | Информация о текущем пользователе и ролях |
-| `GET /api/v1/admin/diagnostics` | Диагностика инфраструктуры (требуется роль `admin`) |
-| `POST /api/v1/datasets/upload`, `POST /api/v1/datasets/from-url` | Загрузка датасета из файла или по публичному URL |
-| `GET /api/v1/datasets`, `GET/PATCH/DELETE /api/v1/datasets/{id}` | Список, предпросмотр, переименование и удаление датасетов |
-| `GET /api/v1/datasets/{id}/download?format=csv\|xlsx` | Экспорт датасета |
-| `POST/PATCH/GET /api/v1/datasets/{id}/processing/*` | 9 операций предобработки (`remove-columns`, `remove-rows`, `cell`, `missing`, `drop-missing`, `fill-mean`, `scale`, `encode`, `one-hot`) |
-| `POST /api/v1/analysis/correlation`, `POST /api/v1/analytic/models`, `POST /api/v1/analysis/predict` | Корреляция и классический анализ |
-| `POST /api/v1/networks/train` | Постановка задачи обучения ANFIS |
-| `GET /api/v1/tasks/{id}`, `/results`, `/rules`, `/model`, `/predict`, `/cancel` | Управление задачей ANFIS и получение результатов |
-
----
-
-## Визуализация результатов
-
-Сервис возвращает структурированные JSON-данные и намеренно не генерирует изображения внутри контейнера, чтобы не утяжелять образ и не смешивать вычисления с представлением. Для построения графиков и таблиц по ответам API предусмотрен отдельный скрипт `scripts/visualize_task.py`:
+Сам сервис картинки не рисует, а отдаёт данные в JSON. Для построения графиков по завершённой задаче есть отдельный скрипт `scripts/visualize_task.py`:
 
 ```powershell
 python scripts/visualize_task.py --task-id <TASK_UUID> --username demo --password demo-change-me
 ```
 
-Также поддерживается передача готового токена (`--token <JWT>`), локальный режим (`--user-id <ID>`) и офлайн-режим по сохранённым JSON-файлам (`--results-file`, `--rules-file`).
+Можно также передать `--token <JWT>`, `--user-id <ID>` (для локального режима) или локальные JSON-файлы через `--results-file` и `--rules-file`.
 
-В папку `artifacts/plots/<task_id>/` сохраняются:
-* `learning_curve.png` — график `Train MSE` и `Validation MSE` по эпохам с отметкой `best_epoch`;
-* `actual_vs_predicted.png` — диаграмма рассеяния «факт vs прогноз» на тестовой выборке;
-* `membership_functions.png` — обученные гауссовы функции принадлежности по каждому признаку (в исходных единицах);
-* `metrics.csv` и `summary.md` — сводные таблицы параметров, метрик и извлечённых правил.
+В `artifacts/plots/<task_id>/` сохраняются:
+- `learning_curve.png` — кривые ошибки train/validation по эпохам
+- `actual_vs_predicted.png` — факт против прогноза на тесте
+- `membership_functions.png` — гауссовы функции принадлежности по признакам
+- `metrics.csv` и `summary.md` — метрики и список правил
 
----
+## Локальный запуск и тесты (без Docker)
 
-## Локальная разработка и тестирование (без Docker)
-
-В локальном режиме используется `INFRA_ENABLED=false` и `AUTH_ENABLED=false` (файловое хранилище в `.data/neuro_fuzzy` и фоновое обучение в процессе API).
+Для запуска и тестов без контейнеров используются `INFRA_ENABLED=false` и `AUTH_ENABLED=false` (файлы складываются локально в `.data/neuro_fuzzy`).
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
-```
-
-Запуск автотестов (191 тест: ядро ANFIS TS-0/TS-1, API, предобработка, классический анализ, аутентификация, конфигурации Docker/Keycloak, визуализация):
-```powershell
 pytest -q
 ```
 
-Локальный запуск API без внешних контейнеров:
+Запуск API локально:
 ```powershell
 $env:INFRA_ENABLED="false"
 $env:AUTH_ENABLED="false"
 uvicorn app.neuro_fuzzy_service.main:app --reload
 ```
 
----
-
-## План дальнейших работ
-
-Список следующих задач по доработке, тестированию и интеграции в общую систему вынесен в [ROADMAP.md](ROADMAP.md).
+Что планируется делать дальше — в [ROADMAP.md](ROADMAP.md).
